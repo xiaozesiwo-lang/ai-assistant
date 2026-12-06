@@ -69,7 +69,7 @@ KIND_NAMES = {"文字": "text", "聊天": "text", "文本": "text", "图片": "i
 
 CATALOG = Catalog(BASE / "catalog.json")
 BRAIN = Brain(BASE)
-VERSION = "2.2"
+VERSION = "2.3"
 
 log_lock = threading.Lock()
 
@@ -277,6 +277,7 @@ class ChatState:
         self.next_video = 1
         self.last_written = None   # last long content the writer produced
         self.interview = None      # {"qa": [...], "q": "..."} while interviewing
+        self.rep = None            # 复刻窗口的进度：产品图、参考图、卖点
 
     def add_image(self, path, source):
         iid = self.next_id
@@ -1310,8 +1311,10 @@ STUDIO_LOCK = threading.Lock()
 STUDIO_DEFAULTS = {
     "image": {"aspect": "3:4", "count": 1, "res": "2K", "optimize": True},
     "video": {"duration": 5, "resolution": "720p", "aspect": "9:16", "audio": True, "optimize": True},
+    "replicate": {"aspect": "auto", "res": "2K", "style": "layout"},
 }
-ASPECTS = {"image": ["1:1", "3:4", "4:3", "9:16", "16:9"], "video": ["9:16", "16:9", "1:1"]}
+ASPECTS = {"image": ["1:1", "3:4", "4:3", "9:16", "16:9"], "video": ["9:16", "16:9", "1:1"],
+           "replicate": ["auto", "1:1", "3:4", "9:16"]}
 PENDING_JOBS = {}   # id -> (chat_id, kind, args, created)
 
 
@@ -1339,7 +1342,7 @@ def set_studio(chat_id, mode):
     if mode is None:
         d.pop(chat_id, None)
     else:
-        role = "image" if mode == "image" else "video_draft"
+        role = "video_draft" if mode == "video" else "image"
         old = d.get(chat_id) or {}
         cfg = old if old.get("mode") == mode else dict(STUDIO_DEFAULTS[mode], mode=mode, model=load_models()[role]["primary"])
         d[chat_id] = cfg
@@ -1400,6 +1403,8 @@ def _select(placeholder, options, value, initial=None):
 def studio_card(chat_id):
     cfg = studio_of(chat_id)
     mode = cfg["mode"]
+    if mode == "replicate":
+        return replicate_card(chat_id)
     kind = "image" if mode == "image" else "video"
     mid = cfg["model"]
     r = CATALOG.rank_of(mid)
@@ -1503,7 +1508,8 @@ description: 视频工作室里把用户的一句话改写成视频生成提示�
 
 
 def ensure_prompt_skills():
-    for name, text in (("出图提示词", IMAGE_PROMPT_SKILL), ("视频提示词", VIDEO_PROMPT_SKILL)):
+    for name, text in (("出图提示词", IMAGE_PROMPT_SKILL), ("视频提示词", VIDEO_PROMPT_SKILL),
+                       ("电商复刻", REPLICATE_SKILL)):
         if not BRAIN.read_skill(name):
             BRAIN.save_skill(name, text)
 
@@ -1584,6 +1590,8 @@ def run_pending(jid):
             turn = Turn()
             if kind == "image":
                 tool_generate_image(st, chat_id, args, turn)
+            elif kind == "replicate":
+                replicate_run(chat_id, st, args, turn)
             else:
                 tool_generate_video(st, chat_id, args, turn)
             if turn.footer():
@@ -1609,7 +1617,7 @@ def apply_card_action(value, option):
             m[role]["backup"], m[role]["primary"] = m[role]["primary"], option
             save_models(m)
         return "%s 已换成 %s" % (ROLES[role], option), defaults_card()
-    if k in ("model", "aspect", "count", "duration", "resolution", "audio", "res", "optimize"):
+    if k in ("model", "aspect", "count", "duration", "resolution", "audio", "res", "optimize", "style"):
         c = value["c"]
         if not studio_of(c):
             return "这个窗口已不是工作室", None
@@ -1646,7 +1654,7 @@ def on_card_action(data):
 
 
 def create_studio_group(chat_id, mode, open_id):
-    name = "🖼 图片工作室" if mode == "image" else "🎬 视频工作室"
+    name = {"image": "🖼 图片工作室", "video": "🎬 视频工作室", "replicate": "🪞 复刻工作室"}[mode]
     if CreateChatRequest and open_id:
         try:
             req = (CreateChatRequest.builder().user_id_type("open_id").set_bot_manager(True)
@@ -1656,14 +1664,18 @@ def create_studio_group(chat_id, mode, open_id):
             if resp.success():
                 gid = resp.data.chat_id
                 set_studio(gid, mode)
-                send_text(gid, "这是你的%s。直接发描述就开始做，不用 @ 我。" % name)
-                send_card(gid, studio_card(gid))
+                if mode == "replicate":
+                    send_card(gid, studio_card(gid))
+                    send_text(gid, REPLICATE_GUIDE)
+                else:
+                    send_text(gid, "这是你的%s。直接发描述就开始做，不用 @ 我。" % name)
+                    send_card(gid, studio_card(gid))
                 send_text(chat_id, "✅ 已建好群「%s」，去飞书消息列表里找它。" % name)
                 return
             log("建群失败", resp.code, resp.msg)
         except Exception:  # noqa
             log("建群出错", traceback.format_exc())
-    send_text(chat_id, "我建不了群（可能缺少建群权限）。你可以自己建：\n1. 飞书右上角 ＋ → 创建群组，名字随意\n2. 群设置 → 群机器人 → 添加机器人，选我\n3. 在群里 @我 发“设为%s窗口”" % ("图片" if mode == "image" else "视频"))
+    send_text(chat_id, "我建不了群（可能缺少建群权限）。你可以自己建：\n1. 飞书右上角 ＋ → 创建群组，名字随意\n2. 群设置 → 群机器人 → 添加机器人，选我\n3. 在群里 @我 发“设为%s窗口”" % {"image": "图片", "video": "视频", "replicate": "复刻"}[mode])
 
 
 def studio_command(chat_id, st, t, open_id=None):
@@ -1671,6 +1683,13 @@ def studio_command(chat_id, st, t, open_id=None):
         create_studio_group(chat_id, "image", open_id)
     elif t in ("开视频窗口", "视频窗口", "视频工作室"):
         create_studio_group(chat_id, "video", open_id)
+    elif t in ("开复刻窗口", "复刻窗口", "复刻工作室"):
+        create_studio_group(chat_id, "replicate", open_id)
+    elif t in ("设为复刻窗口", "设成复刻窗口"):
+        set_studio(chat_id, "replicate")
+        st.rep = None
+        send_card(chat_id, studio_card(chat_id))
+        send_text(chat_id, REPLICATE_GUIDE)
     elif t in ("设为图片窗口", "设成图片窗口"):
         set_studio(chat_id, "image")
         send_card(chat_id, studio_card(chat_id))
@@ -1685,6 +1704,280 @@ def studio_command(chat_id, st, t, open_id=None):
     else:
         return False
     return True
+
+
+# ---------------------------------------------------------------- 电商复刻（复刻窗口）
+REPLICATE_SKILL = """---
+name: 电商复刻
+description: 复刻窗口里，看着一张参考图（别人的主图/详情图）和用户的产品图，写出给生图模型的提示词
+---
+## 两种模式
+- 排版复刻（带文案）：复刻参考图的文案排版结构、字体风格、字号比例、信息层级、色块布局、光影特效、元素位置关系，保留原图的视觉节奏和转化逻辑。文字内容根据用户产品的属性、外观、材质和卖点重新原创，不能照抄参考图的文字。
+- 构图复刻（不带字）：只复刻参考图的构图、机位角度和高度、景别、光线方向和质感、色调氛围、产品摆放方式。画面里不出现任何文字、水印、logo。人物、场景、道具换成新的，跟参考图相似但不雷同。
+## 共同铁则
+1. 产品一致性最高优先级：产品的造型、结构细节、材质质感、颜色纹理和产品图完全一致，只允许改背景、场景、光影、角度和摆放。
+2. 不复制参考图里的产品、文案内容和人物长相。
+3. 有的屏可以不放产品本体，用功能或材质的可视化来表达（参考图本身就是这样时）。
+4. 真实商业摄影质感，不要 AI 感、塑料感；无变形、无水印、无边框。
+## 写提示词的步骤
+1. 先看参考图：它是哪种屏（封面主图/卖点屏/场景屏/细节屏/参数屏/尺寸屏…），版面怎么分区，文字在哪、几层、多大，产品在画面哪里、多大、什么角度，光从哪来、什么色调。
+2. 再看产品图：品类、外观、颜色、材质、可能的卖点。用户写了卖点就用用户的，不要编造参数和数字。
+3. 写成一段中文提示词，开头说明“图1是排版/构图参考，图2起是要展示的产品”，然后把上面看到的版面、位置、光影、色调具体写出来；排版复刻模式要把每一处文字的具体内容写出来（用中文引号括起来），文字短而有力。
+4. 长度 150~400 字。
+## 要避开的错误
+"""
+
+REPLICATE_GUIDE = """🪞 复刻怎么用：
+1. 先发产品图（1~3 张，白底或实拍都行），可以顺便打一行卖点，比如“卖点：316不锈钢，12小时保温”
+2. 发完说“好了”
+3. 再发要复刻的参考图（别人的主图或详情图，一次最多 10 张）
+4. 发完说“开始”，每张参考图出一张对应的图
+
+其他说法：
+· 重做 3 —— 第 3 张再出一次
+· 再来一遍 —— 同一批参考图全部重出
+· 换产品 —— 从第 1 步重新开始
+· 上面卡片可切换：排版复刻（带文案）/ 构图复刻（不带字）、比例、模型"""
+
+REPLICATE_STYLES = {"layout": "排版复刻·带文案", "scene": "构图复刻·不带字"}
+REPLICATE_MAX_REFS = 10
+REPLICATE_POOL = ThreadPoolExecutor(max_workers=3)
+DONE_WORDS = ("好了", "好", "完了", "发完了", "就这些", "ok", "OK", "下一步", "产品好了")
+START_WORDS = ("开始", "开跑", "生成", "开始吧", "好了", "复刻", "出图", "go", "GO")
+
+
+def replicate_card(chat_id):
+    cfg = studio_of(chat_id)
+    mid = cfg["model"]
+    res = cfg.get("res", "2K") if supports_4k(mid) else "2K"
+    each, e = cost_image(mid, res)
+    style = cfg.get("style", "layout")
+    aspect = cfg.get("aspect", "auto")
+    now = "模式：**%s**\n模型：**%s** · %s · 每张约 %s（另加一次看图写提示词，几分钱）\n比例：%s\n不知道怎么用就发“怎么用”。" % (
+        REPLICATE_STYLES.get(style, style), mid, res, fmt_cny(each, e) if each is not None else "未知",
+        "跟参考图一样" if aspect == "auto" else aspect)
+    els = [{"tag": "div", "text": {"tag": "lark_md", "content": now}},
+           {"tag": "action", "actions": [_btn(v, {"k": "style", "v": k, "c": chat_id}, k == style)
+                                         for k, v in REPLICATE_STYLES.items()]},
+           {"tag": "action", "actions": [_select("换生图模型（🏆质量 💰性价比 🪙便宜）", model_options("image", mid),
+                                                 {"k": "model", "c": chat_id}, mid)]},
+           {"tag": "action", "actions": [_btn("同参考图" if a == "auto" else a, {"k": "aspect", "v": a, "c": chat_id}, a == aspect)
+                                         for a in ASPECTS["replicate"]]}]
+    if supports_4k(mid):
+        els.append({"tag": "action", "actions": [_btn(x, {"k": "res", "v": x, "c": chat_id}, x == cfg.get("res", "2K"))
+                                                 for x in ("2K", "4K")]})
+    els.append({"tag": "note", "elements": [{"tag": "plain_text", "content": "带文案排版建议用 doubao-seedream-5.0-pro（图内文字更稳）；不带字的构图复刻用 doubao-seedream-5.5 性价比高。发“设置”再调出这张卡片。"}]})
+    return {"config": {"wide_screen_mode": True, "update_multi": True},
+            "header": {"title": {"tag": "plain_text", "content": "🪞 复刻工作室"}, "template": "orange"},
+            "elements": els}
+
+
+def nearest_aspect(path):
+    try:
+        w, h = Image.open(path).size
+    except Exception:  # noqa
+        return "3:4"
+    r = w / float(h)
+    best, diff = "3:4", 9.0
+    for a in ASPECTS["image"]:
+        x, y = a.split(":")
+        d = abs((float(x) / float(y)) - r) / r
+        if d < diff:
+            best, diff = a, d
+    return best
+
+
+def replicate_planners():
+    m = load_models()
+    v = m.get("vision") or {}
+    order = [v.get("primary"), v.get("backup"), "gemini-4-hydrogen", m["chat"]["backup"], m["chat"]["primary"]]
+    out = []
+    for x in order:
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
+def replicate_fallback_prompt(style, n_prod, notes):
+    prod = "图2" if n_prod == 1 else "图2到图%d" % (n_prod + 1)
+    if style == "layout":
+        body = ("图1是排版参考，%s是要展示的产品。精准复刻图1的文案排版结构、字体风格、字号比例、信息层级、色块布局、光影特效和元素位置关系；"
+                "禁止复制图1的产品、文案内容和人物长相，文字内容根据%s产品的外观、材质和卖点重新原创，短而有力，清晰锐利。") % (prod, prod)
+    else:
+        body = ("图1是构图参考，%s是要展示的产品。复刻图1的构图、机位角度和高度、景别、光线方向、色调质感和产品摆放方式；"
+                "人物、场景、道具换成新的，相似但不雷同；画面里不出现任何文字、水印、logo。") % prod
+    tail = "产品必须和%s完全一致：造型、结构细节、材质质感、颜色纹理都不能改，只能改背景、场景、光影、角度和摆放。真实商业摄影质感，无变形、无AI感。" % prod
+    if notes:
+        tail += "产品信息：%s。" % notes
+    return body + tail
+
+
+def replicate_plan(ref_path, prod_paths, style, notes, extra, turn):
+    """Look at the reference + product and write a prompt for the image model."""
+    skill = BRAIN.read_skill("电商复刻") or REPLICATE_SKILL
+    task = """{skill}
+
+这次的模式：{mode}
+用户写的产品信息/卖点：{notes}
+用户这次的额外要求：{extra}
+图片顺序：第1张是参考图，后面 {n} 张是用户的产品图（生图时也按这个顺序：图1=参考，图2起=产品）。
+
+只输出 JSON：{{"screen": "参考图是哪种屏，几个字", "prompt": "给生图模型的完整中文提示词"}}""".format(
+        skill=skill, mode=REPLICATE_STYLES.get(style, style), notes=notes or "（没写，从产品图判断，不要编参数）",
+        extra=extra or "（无）", n=len(prod_paths))
+    parts = [{"type": "text", "text": task}]
+    for pth in [ref_path] + list(prod_paths):
+        parts.append({"type": "image_url", "image_url": {"url": to_data_uri(pth, 1568)}})
+    for m in replicate_planners():
+        try:
+            msg, usage = MG.chat(m, [{"role": "user", "content": parts}])
+        except Exception as e:  # noqa
+            log("复刻规划失败", m, e)
+            continue
+        cny, est = cost_text(m, usage)
+        record_usage(m, "chat", cny, est)
+        turn.add(m, cny, est)
+        raw = msg.get("content") or ""
+        mm = re.search(r"\{.*\}", raw, re.S)
+        try:
+            data = json.loads(mm.group(0)) if mm else {}
+        except ValueError:
+            data = {}
+        if (data.get("prompt") or "").strip():
+            return data["prompt"].strip(), (data.get("screen") or "").strip()
+    return replicate_fallback_prompt(style, len(prod_paths), notes), ""
+
+
+def replicate_one(idx, ref_path, prod_paths, cfg, notes, extra, turn):
+    style = cfg.get("style", "layout")
+    prompt, screen = replicate_plan(ref_path, prod_paths, style, notes, extra, turn)
+    aspect = cfg.get("aspect", "auto")
+    if aspect == "auto":
+        aspect = nearest_aspect(ref_path)
+    model = cfg["model"]
+    res = cfg.get("res", "2K") if supports_4k(model) else "2K"
+    data = MG.image(model, prompt, [ref_path] + list(prod_paths), aspect, res)
+    cny, e = cost_image(model, res)
+    record_usage(model, "image", cny, e)
+    turn.add(model, cny, e)
+    day = OUTPUTS / datetime.date.today().isoformat()
+    day.mkdir(parents=True, exist_ok=True)
+    path = day / ("%s_复刻%d_%s.png" % (datetime.datetime.now().strftime("%H%M%S"), idx, safe_name(model)))
+    Image.open(io.BytesIO(data)).save(path, "PNG")
+    return path, prompt, screen
+
+
+def replicate_run(chat_id, st, args, turn):
+    """args: {"refs": [(idx, path)], "product": [path], "notes", "extra", "cfg"}"""
+    cfg = args["cfg"]
+    items = args["refs"]
+    send_text(chat_id, "⏳ 开始复刻 %d 张（%s · %s），每张大约 30~90 秒，好一张发一张。" % (
+        len(items), REPLICATE_STYLES.get(cfg.get("style"), ""), cfg["model"]))
+    futures = [(idx, REPLICATE_POOL.submit(replicate_one, idx, ref, args["product"], cfg,
+                                           args.get("notes", ""), args.get("extra", ""), turn))
+               for idx, ref in items]
+    ok = 0
+    for idx, f in futures:
+        try:
+            path, prompt, screen = f.result()
+        except Exception as e:  # noqa
+            log("复刻出错", idx, traceback.format_exc())
+            send_text(chat_id, "第 %d 张没出来：%s\n发“重做 %d”再试一次。" % (idx, str(e)[:200], idx))
+            continue
+        iid = st.add_image(path, "复刻第%d张（%s）" % (idx, cfg["model"]))
+        send_image(chat_id, path)
+        send_text(chat_id, "↑ 第 %d 张%s（#%d）" % (idx, "·" + screen if screen else "", iid))
+        rep = st.rep or {}
+        rep.setdefault("prompts", {})[idx] = prompt
+        ok += 1
+    st.last_prompt = None
+    send_text(chat_id, "✅ 完成 %d/%d 张。不满意就说哪张哪里不好，比如“重做 2，文字太多”。" % (ok, len(items)))
+
+
+def replicate_start(chat_id, st, idx_list, extra=""):
+    rep = st.rep
+    cfg = studio_of(chat_id)
+    items = [(i, rep["refs"][i - 1]) for i in idx_list if 1 <= i <= len(rep["refs"])]
+    if not items:
+        send_text(chat_id, "没有可复刻的参考图。先发参考图，再说“开始”。")
+        return
+    model = cfg["model"]
+    res = cfg.get("res", "2K") if supports_4k(model) else "2K"
+    each, e = cost_image(model, res)
+    args = {"refs": items, "product": rep["product"], "notes": rep.get("notes", ""), "extra": extra, "cfg": dict(cfg)}
+    if each is not None and each * len(items) > confirm_line():
+        jid = "%d" % (time.time() * 1000)
+        PENDING_JOBS[jid] = (chat_id, "replicate", args, time.time())
+        send_card(chat_id, confirm_card(jid, "🪞 确认复刻 %d 张？" % len(items),
+                                        "%s %s × %d 张，约 %s（另加看图写提示词几分钱）" % (
+                                            model, res, len(items), fmt_cny(each * len(items), e))))
+        return
+    turn = Turn()
+    replicate_run(chat_id, st, args, turn)
+    if turn.footer():
+        send_text(chat_id, turn.footer())
+
+
+def replicate_message(chat_id, st, text, new_ids):
+    if getattr(st, "rep", None) is None:
+        st.rep = {"phase": "product", "product": [], "refs": [], "notes": ""}
+    rep = st.rep
+    new_paths = [st.images[i]["path"] for i in new_ids if i in st.images]
+    st.pending = []
+    t = normalize_command(text) if text else ""
+
+    if t in ("怎么用", "用法", "说明"):
+        send_text(chat_id, REPLICATE_GUIDE)
+        return
+    if t in ("换产品", "重新开始", "新产品"):
+        st.rep = {"phase": "product", "product": [], "refs": [], "notes": ""}
+        send_text(chat_id, "好，发新产品图（1~3 张），发完说“好了”。")
+        return
+
+    if rep["phase"] == "product":
+        rep["product"] = (rep["product"] + new_paths)[-3:]
+        if t and t not in DONE_WORDS:
+            rep["notes"] = (rep["notes"] + "；" + text).strip("；") if rep["notes"] else text
+        if not rep["product"]:
+            send_text(chat_id, "先发产品图（1~3 张）。" if not t else "记下了。现在发产品图（1~3 张）。")
+            return
+        if t and t not in DONE_WORDS and not new_paths:
+            send_text(chat_id, "卖点记下了。产品图现在 %d 张，还有就继续发，发完说“好了”。" % len(rep["product"]))
+            return
+        if t in DONE_WORDS or (t and new_paths):
+            rep["phase"] = "refs"
+            rep["refs"] = []
+            send_text(chat_id, "✅ 产品图 %d 张%s。\n现在发要复刻的参考图（最多 %d 张），发完说“开始”。" % (
+                len(rep["product"]), "，卖点已记下" if rep["notes"] else "", REPLICATE_MAX_REFS))
+        else:
+            send_text(chat_id, "收到产品图，现在共 %d 张。还有就继续发，发完说“好了”（也可以打一行卖点）。" % len(rep["product"]))
+        return
+
+    # phase == refs
+    m = re.match(r"^(重做|重来|再做|再出)\s*第?\s*([\d\s,，、]+)\s*张?\s*[，,:：]?\s*(.*)$", t, re.S)
+    if m and rep["refs"]:
+        idx = [int(x) for x in re.findall(r"\d+", m.group(2))]
+        replicate_start(chat_id, st, idx, m.group(3).strip())
+        return
+    if t in ("再来一遍", "全部重做", "再来一次", "全部重来") and rep["refs"]:
+        replicate_start(chat_id, st, list(range(1, len(rep["refs"]) + 1)))
+        return
+    if new_paths:
+        if rep.get("ran"):
+            rep["refs"], rep["ran"] = [], False
+        room = REPLICATE_MAX_REFS - len(rep["refs"])
+        rep["refs"].extend(new_paths[:max(0, room)])
+        if len(new_paths) > room:
+            send_text(chat_id, "一次最多 %d 张，多出来的我先不管。" % REPLICATE_MAX_REFS)
+    if not t:
+        send_text(chat_id, "参考图现在 %d 张，发完说“开始”。" % len(rep["refs"]))
+        return
+    if not rep["refs"]:
+        send_text(chat_id, "还没收到参考图。发别人的主图或详情图过来，再说“开始”。")
+        return
+    extra = "" if t in START_WORDS else text
+    rep["ran"] = True
+    replicate_start(chat_id, st, list(range(1, len(rep["refs"]) + 1)), extra)
 
 
 # ---------------------------------------------------------------- brain features
@@ -1939,6 +2232,7 @@ HELP = """我是你的个人 AI 助手，直接说人话就行，比如：
 · 导出大脑 —— 把记忆、技能、测试集打包发你
 · 模型 —— 弹出选模型卡片，点一下就换
 · 开图片窗口 ／ 开视频窗口 —— 建专门的群，发描述就出图/出视频，在卡片上选模型和比例
+· 开复刻窗口 —— 发产品图 + 别人的主图/详情图，照着对方的排版或构图光影，给你的产品出一套
 · 推荐 ／ 动态 ／ 花费 ／ 资产 ／ 状态 ／ 清空
 
 每条回复最后会标明用了哪个模型、花了多少钱。"""
@@ -2021,6 +2315,10 @@ def _handle(chat_id, message_id, msg_type, content, open_id=None):
                 new_ids.append(iid)
                 st.pending.append(iid)
             text = re.sub(r"@_user_\d+", "", text).strip()
+            if studio and studio["mode"] == "replicate":
+                if not (text and handle_command(chat_id, st, text, open_id)):
+                    replicate_message(chat_id, st, text, new_ids)
+                return
             if not text:
                 if new_ids and studio:
                     send_text(chat_id, "收到图 %s，接着发文字描述，我就拿它%s。" % (
