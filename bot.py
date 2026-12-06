@@ -7,6 +7,7 @@ import io
 import json
 import re
 import shutil
+import subprocess
 import os
 import sys
 import threading
@@ -69,7 +70,7 @@ KIND_NAMES = {"文字": "text", "聊天": "text", "文本": "text", "图片": "i
 
 CATALOG = Catalog(BASE / "catalog.json")
 BRAIN = Brain(BASE)
-VERSION = "2.3"
+VERSION = "2.4"
 
 log_lock = threading.Lock()
 
@@ -1305,6 +1306,52 @@ def watcher_loop():
             log("监视出错", traceback.format_exc())
 
 
+# ---------------------------------------------------------------- self update (飞书里发“更新”)
+UPDATE_SCRIPT = Path("/opt/ai-producer/update_github.sh")
+UPDATE_LOG = BASE / "update.log"
+DEFAULT_REPO = "xiaozesiwo-lang/ai-assistant"
+
+
+def self_update(chat_id):
+    if not UPDATE_SCRIPT.exists() or not shutil.which("systemd-run"):
+        send_text(chat_id, "这台机器上不能自动更新（只有腾讯云服务器上可以）。")
+        return
+    if ACTIVE["n"] > 1:
+        send_text(chat_id, "还有 %d 个任务在跑，等它们做完再发“更新”。" % (ACTIVE["n"] - 1))
+        return
+    repo_file = UPDATE_SCRIPT.parent / "github_repo.txt"
+    arg = "" if repo_file.exists() and repo_file.read_text(encoding="utf-8").strip() else " " + DEFAULT_REPO
+    try:
+        UPDATE_LOG.unlink()
+    except FileNotFoundError:
+        pass
+    (BASE / "restart_notice.json").write_text(json.dumps({"chat_id": chat_id}), encoding="utf-8")
+    cmd = "bash %s%s > %s 2>&1; echo \"EXIT=$?\" >> %s" % (UPDATE_SCRIPT, arg, UPDATE_LOG, UPDATE_LOG)
+    # 用 systemd-run 在机器人进程外面跑，重启机器人时更新脚本不会被一起杀掉
+    r = subprocess.run(["systemd-run", "--unit=ai-producer-update-%d" % int(time.time()), "--collect",
+                        "bash", "-c", cmd], capture_output=True, text=True)
+    if r.returncode != 0:
+        (BASE / "restart_notice.json").unlink(missing_ok=True)
+        send_text(chat_id, "启动更新失败：%s" % (r.stderr or r.stdout)[:300])
+        return
+    send_text(chat_id, "⏳ 正在从 GitHub 拉最新代码，大约 1 分钟。成功的话我会重启，回来时告诉你版本号。")
+    threading.Thread(target=_watch_update, args=(chat_id,), daemon=True).start()
+
+
+def _watch_update(chat_id):
+    for _ in range(60):
+        time.sleep(5)
+        txt = read_text(UPDATE_LOG)
+        m = re.search(r"EXIT=(\d+)", txt)
+        if m:
+            if m.group(1) != "0":
+                (BASE / "restart_notice.json").unlink(missing_ok=True)
+                tail = "\n".join(txt.strip().splitlines()[-6:])
+                send_text(chat_id, "❌ 更新没成功，还在用旧版本 v%s：\n%s" % (VERSION, tail[-600:]))
+            return
+    send_text(chat_id, "更新好像卡住了（5 分钟没结果）。发“状态”看看版本号，还是旧的就过会儿再发一次“更新”。")
+
+
 # ---------------------------------------------------------------- studios & cards
 STUDIO_FILE = BASE / "studios.json"
 STUDIO_LOCK = threading.Lock()
@@ -2234,6 +2281,7 @@ HELP = """我是你的个人 AI 助手，直接说人话就行，比如：
 · 开图片窗口 ／ 开视频窗口 —— 建专门的群，发描述就出图/出视频，在卡片上选模型和比例
 · 开复刻窗口 —— 发产品图 + 别人的主图/详情图，照着对方的排版或构图光影，给你的产品出一套
 · 推荐 ／ 动态 ／ 花费 ／ 资产 ／ 状态 ／ 清空
+· 更新 —— 从 GitHub 拉最新版本并重启（Claude 改完代码后发这个）
 
 每条回复最后会标明用了哪个模型、花了多少钱。"""
 
@@ -2278,6 +2326,8 @@ def handle_command(chat_id, st, text, open_id=None):
         ok = CATALOG.refresh(force=True)
         CATALOG.refresh_rankings(force=True)
         send_text(chat_id, "价格已更新（%d 个模型）。" % len(CATALOG.models) if ok else "更新失败，网络问题，稍后再试。")
+    elif t in ("更新", "/更新", "升级", "更新机器人"):
+        self_update(chat_id)
     elif t in ("重启", "/重启"):
         restart_when_idle("用户要求", chat_id)
         send_text(chat_id, "好，手上的活干完就重启（当前进行中：%d 个）。" % ACTIVE["n"])
