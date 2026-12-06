@@ -34,6 +34,13 @@ SEEDREAM_SIZES = {
     "9:16": "1152x2048",
     "16:9": "2048x1152",
 }
+SEEDREAM_SIZES_4K = {
+    "1:1": "4096x4096",
+    "3:4": "3072x4096",
+    "4:3": "4096x3072",
+    "9:16": "2304x4096",
+    "16:9": "4096x2304",
+}
 GPT_IMAGE_SIZES = {
     "1:1": "1024x1024",
     "3:4": "1024x1536",
@@ -82,12 +89,13 @@ class ModelGo:
         return msg, usage
 
     # ---------- images ----------
-    def image(self, model, prompt, ref_paths=None, aspect="3:4"):
+    def image(self, model, prompt, ref_paths=None, aspect="3:4", res="2K"):
         """Generate one image. Returns raw image bytes."""
         refs = [to_data_uri(p) for p in (ref_paths or [])][: max_refs(model)]
         body = {"model": model, "prompt": prompt}
         if model.startswith("doubao-seedream"):
-            body["size"] = SEEDREAM_SIZES.get(aspect, "1344x1792")
+            table = SEEDREAM_SIZES_4K if res == "4K" else SEEDREAM_SIZES
+            body["size"] = table.get(aspect, table["3:4"])
             body["watermark"] = False
         elif model.startswith("gpt-image"):
             body["size"] = GPT_IMAGE_SIZES.get(aspect, "1024x1536")

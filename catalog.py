@@ -153,7 +153,7 @@ class Catalog:
                 return _f(t["price"]), False
         for t in tiers:
             if t.get("unit") == "张" and t.get("bucket", "").startswith("image_output"):
-                return _f(t["price"]), False
+                return _f(t["price"]), big  # asked for large but only one tier listed: mark as estimate
         for t in tiers:  # token billed
             if t.get("bucket") == "image_output" and t.get("unit") == "M":
                 toks = self._img_tokens(model_id)

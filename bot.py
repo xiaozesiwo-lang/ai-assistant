@@ -69,7 +69,7 @@ KIND_NAMES = {"文字": "text", "聊天": "text", "文本": "text", "图片": "i
 
 CATALOG = Catalog(BASE / "catalog.json")
 BRAIN = Brain(BASE)
-VERSION = "2.1"
+VERSION = "2.2"
 
 log_lock = threading.Lock()
 
@@ -138,8 +138,12 @@ def cost_text(model, usage):
     return usd * rate(), False
 
 
-def cost_image(model):
-    p = CATALOG.image_price(model)
+def supports_4k(model):
+    return model.startswith("doubao-seedream")
+
+
+def cost_image(model, res="2K"):
+    p = CATALOG.image_price(model, big=(res == "4K"))
     if not p:
         return None, True
     return p[0] * rate(), p[1]
@@ -751,19 +755,21 @@ def tool_generate_image(st, chat_id, args, turn):
     refs = resolve_refs(st, args.get("references"))
     count = max(1, min(4, int(args.get("count") or 1)))
     m0 = args.get("model") or load_models()[role]["primary"]
-    each, _e = cost_image(m0)
+    res = args.get("res") if args.get("res") == "4K" and supports_4k(m0) else "2K"
+    each, _e = cost_image(m0, res)
     if each is not None and each * count > confirm_line() and not args.get("confirmed"):
         return {"ok": False, "need_confirm": True,
-                "quote": "%s × %d 张，%s" % (m0, count, fmt_cny(each * count, _e)),
+                "quote": "%s %s × %d 张，%s" % (m0, res, count, fmt_cny(each * count, _e)),
                 "note": "超过确认线，先把报价告诉用户，确认后再用 confirmed=true 调用。"}
     day = OUTPUTS / datetime.date.today().isoformat()
     day.mkdir(parents=True, exist_ok=True)
     ids, used, total, est = [], None, 0.0, False
     for i in range(count):
         data, used = run_with_fallback(
-            role, lambda m: MG.image(m, args["prompt"], refs, args.get("aspect_ratio", "3:4")),
+            role, lambda m: MG.image(m, args["prompt"], refs, args.get("aspect_ratio", "3:4"),
+                                     res if supports_4k(m) else "2K"),
             preferred=args.get("model") or None)
-        cny, e = cost_image(used)
+        cny, e = cost_image(used, res if supports_4k(used) else "2K")
         record_usage(used, "image", cny, e)
         turn.add(used, cny, e)
         total += cny or 0
@@ -1302,8 +1308,8 @@ def watcher_loop():
 STUDIO_FILE = BASE / "studios.json"
 STUDIO_LOCK = threading.Lock()
 STUDIO_DEFAULTS = {
-    "image": {"aspect": "3:4", "count": 1},
-    "video": {"duration": 5, "resolution": "720p", "aspect": "9:16", "audio": True},
+    "image": {"aspect": "3:4", "count": 1, "res": "2K", "optimize": True},
+    "video": {"duration": 5, "resolution": "720p", "aspect": "9:16", "audio": True, "optimize": True},
 }
 ASPECTS = {"image": ["1:1", "3:4", "4:3", "9:16", "16:9"], "video": ["9:16", "16:9", "1:1"]}
 PENDING_JOBS = {}   # id -> (chat_id, kind, args, created)
@@ -1322,7 +1328,10 @@ def save_studios(d):
 
 
 def studio_of(chat_id):
-    return load_studios().get(chat_id)
+    cfg = load_studios().get(chat_id)
+    if cfg:
+        cfg = dict(STUDIO_DEFAULTS[cfg["mode"]], **cfg)
+    return cfg
 
 
 def set_studio(chat_id, mode):
@@ -1395,15 +1404,19 @@ def studio_card(chat_id):
     mid = cfg["model"]
     r = CATALOG.rank_of(mid)
     title = "🖼 图片工作室" if mode == "image" else "🎬 视频工作室"
+    opt = "开" if cfg.get("optimize", True) else "关"
     if mode == "image":
-        now = "当前：**%s**　%s%s\n比例 %s · 每次 %d 张\n直接发文字就出图；先发图再发文字 = 用它当参考图。" % (
-            mid, short_price(mid), (" · 第%d名" % r["rank"]) if r else "", cfg["aspect"], cfg["count"])
+        res = cfg["res"] if supports_4k(mid) else "2K"
+        each, e = cost_image(mid, res)
+        now = "当前：**%s**%s\n%s · 比例 %s · 每次 %d 张 · 每张约 %s\n提示词优化：%s（你说一句大白话，我按“出图提示词”技能补全细节再画）\n先发图再发文字 = 用它当参考图；不满意直接说哪里不好，我会改着重画并记住。" % (
+            mid, (" · 第%d名" % r["rank"]) if r else "", res, cfg["aspect"], cfg["count"],
+            fmt_cny(each, e) if each is not None else "未知", opt)
     else:
         res = CATALOG.pick_resolution(mid, cfg["resolution"])
         cny, est = cost_video(mid, cfg["duration"], res, "文生视频", cfg["audio"])
-        now = "当前：**%s**%s\n%d秒 · %s · %s · %s　每条约 %s\n发文字 = 文生视频；先发一张图再发文字 = 用它当首帧。每次先报价，点确认才生成。" % (
+        now = "当前：**%s**%s\n%d秒 · %s · %s · %s　每条约 %s\n提示词优化：%s\n发文字 = 文生视频；先发一张图再发文字 = 用它当首帧。每次先报价，点确认才生成。" % (
             mid, (" · 第%d名" % r["rank"]) if r else "", cfg["duration"], res, cfg["aspect"],
-            "带声音" if cfg["audio"] else "无声", fmt_cny(cny, est))
+            "带声音" if cfg["audio"] else "无声", fmt_cny(cny, est), opt)
     els = [{"tag": "div", "text": {"tag": "lark_md", "content": now}},
            {"tag": "action", "actions": [_select("换模型（🏆质量 💰性价比 🪙便宜）", model_options(kind, mid),
                                                  {"k": "model", "c": chat_id}, mid)]},
@@ -1412,11 +1425,18 @@ def studio_card(chat_id):
     if mode == "image":
         els.append({"tag": "action", "actions": [_btn("%d张" % n, {"k": "count", "v": n, "c": chat_id}, n == cfg["count"])
                                                  for n in (1, 2, 4)]})
+        if supports_4k(mid):
+            els.append({"tag": "action", "actions": [_btn(x, {"k": "res", "v": x, "c": chat_id}, x == cfg["res"])
+                                                     for x in ("2K", "4K")]})
+        else:
+            els.append({"tag": "div", "text": {"tag": "plain_text", "content": "（这个模型不支持选 4K，要 4K 请换豆包 Seedream）"}})
     else:
         els.append({"tag": "action", "actions": [_btn("%d秒" % n, {"k": "duration", "v": n, "c": chat_id}, n == cfg["duration"])
                                                  for n in (5, 10)] +
                     [_btn(x, {"k": "resolution", "v": x, "c": chat_id}, x == cfg["resolution"]) for x in ("720p", "1080p")] +
                     [_btn("有声" if not cfg["audio"] else "静音", {"k": "audio", "v": not cfg["audio"], "c": chat_id})]})
+    els.append({"tag": "action", "actions": [_btn("提示词优化：%s" % opt, {"k": "optimize", "v": not cfg.get("optimize", True), "c": chat_id},
+                                                  cfg.get("optimize", True))]})
     els.append({"tag": "note", "elements": [{"tag": "plain_text", "content": "价格实时（%s）；排名来自 ModelGo 评测榜。发“设置”再调出这张卡片。" % CATALOG.age_text()}]})
     return {"config": {"wide_screen_mode": True, "update_multi": True},
             "header": {"title": {"tag": "plain_text", "content": title}, "template": "blue" if mode == "image" else "purple"},
@@ -1425,15 +1445,12 @@ def studio_card(chat_id):
 
 def defaults_card():
     m = load_models()
-    els = [{"tag": "div", "text": {"tag": "lark_md", "content": "**默认模型**（点下拉直接换，马上生效）\n前面的标记：🏆质量最好 💰性价比最高 🪙便宜够用；价格实时。"}}]
-    for role in ROLES:
-        kind = ROLE_KIND[role]
-        cur = m[role]["primary"]
-        els.append({"tag": "div", "text": {"tag": "lark_md", "content": "**%s**：%s（%s）" % (ROLES[role], cur, short_price(cur))}})
-        els.append({"tag": "action", "actions": [_select("换%s模型" % ROLES[role], model_options(kind, cur), {"k": "role", "r": role}, cur)]})
-    els.append({"tag": "note", "elements": [{"tag": "plain_text", "content": "想要专门的窗口：发“开图片窗口”或“开视频窗口”。价格更新于 %s。" % CATALOG.age_text()}]})
+    cur = m["chat"]["primary"]
+    els = [{"tag": "div", "text": {"tag": "lark_md", "content": "**聊天模型**：%s（%s）\n点下拉直接换，马上生效。🏆质量最好 💰性价比最高 🪙便宜够用；价格实时。" % (cur, short_price(cur))}},
+           {"tag": "action", "actions": [_select("换聊天模型", model_options("text", cur), {"k": "role", "r": "chat"}, cur)]},
+           {"tag": "note", "elements": [{"tag": "plain_text", "content": "出图、出视频的模型在各自的工作室群里选（发“开图片窗口”“开视频窗口”）。写长文会自动用写作模型 %s。" % m["writer"]["primary"]}]}]
     return {"config": {"wide_screen_mode": True, "update_multi": True},
-            "header": {"title": {"tag": "plain_text", "content": "⚙️ 选模型"}, "template": "turquoise"}, "elements": els}
+            "header": {"title": {"tag": "plain_text", "content": "⚙️ 聊天模型"}, "template": "turquoise"}, "elements": els}
 
 
 def confirm_card(job_id, title, quote):
@@ -1448,15 +1465,92 @@ def send_card(chat_id, card):
     return send(chat_id, "interactive", card)
 
 
+IMAGE_PROMPT_SKILL = """---
+name: 出图提示词
+description: 图片工作室里把用户的一句大白话改写成详细出图提示词时用
+---
+## 步骤
+1. 先判断用户这句话是“新要一张图”，还是对上一张图提意见（“太假了”“脸瘦一点”“换个背景”“再来一张”）。提意见就在上一版提示词上改，不要从头写。
+2. 用户说了的东西一律保留，不准改掉（人物、数量、颜色、文字、风格）。
+3. 用户没说的，补全成一个具体的画面，按这个顺序写成一段中文：主体（年龄、长相、发型、表情）→ 服装 → 动作姿势 → 场景和背景 → 光线 → 镜头（景别、角度、焦段、景深）→ 风格与质感。
+4. 默认写成真实摄影照片：自然光、真实皮肤纹理、毛孔细节、不过度磨皮，避免网红脸、塑料感、AI 感。
+5. 有参考图时，写清楚参考图里哪些要保持一致（人物长相、产品外观），只改用户要求改的部分。
+6. 画面里默认不出现文字、水印、logo，除非用户明确要。
+7. 每次换一点不同的细节（服装、场景、光线），不要每次都一样。
+## 完成前检查
+- 用户原话里的每个要求都在提示词里
+- 没有自相矛盾的描述
+- 长度 80~200 字
+## 要避开的错误
+"""
+
+VIDEO_PROMPT_SKILL = """---
+name: 视频提示词
+description: 视频工作室里把用户的一句话改写成视频生成提示词时用
+---
+## 步骤
+1. 判断是新视频还是对上一条提意见；提意见就在上一版上改。
+2. 用户说了的一律保留。
+3. 按顺序写成一段中文：主体和外观 → 动作（写清起止，5 秒只放 1~2 个动作）→ 场景 → 镜头运动（推、拉、跟、环绕、固定）→ 光线和氛围 → 风格。
+4. 动作要符合物理常识，避免多人复杂交互、手部特写、快速大幅动作这类容易崩的内容。
+5. 有首帧图时，只描述“接下来怎么动”，不要重新描述画面里已有的东西。
+6. 默认不出现字幕和文字。
+## 完成前检查
+- 动作数量和时长匹配
+- 镜头运动只有一种
+## 要避开的错误
+"""
+
+
+def ensure_prompt_skills():
+    for name, text in (("出图提示词", IMAGE_PROMPT_SKILL), ("视频提示词", VIDEO_PROMPT_SKILL)):
+        if not BRAIN.read_skill(name):
+            BRAIN.save_skill(name, text)
+
+
+def optimize_prompt(st, mode, text, n_refs, turn):
+    """Cheap model turns plain words into a detailed prompt using the editable skill + taste.
+    Returns (prompt, feedback_or_empty)."""
+    skill = "出图提示词" if mode == "image" else "视频提示词"
+    last = getattr(st, "last_prompt", None) or "（无）"
+    prompt = f"""{BRAIN.read_skill(skill)}
+
+用户的品味（一定要照顾到，尤其是否决记录）：
+{BRAIN.read("taste", 1500)}
+
+上一版提示词：{last}
+用户这次说：{text}
+附带参考图：{n_refs} 张
+
+只输出 JSON：{{"prompt": "最终提示词", "feedback": "如果用户在否定或批评上一张，用一句话写下他不满意的原因（尽量用他的原话）；否则空字符串"}}"""
+    msg = chat_call("chat", [{"role": "user", "content": prompt}], turn)
+    raw = msg.get("content") or ""
+    m = re.search(r"\{.*\}", raw, re.S)
+    try:
+        data = json.loads(m.group(0)) if m else {}
+    except ValueError:
+        data = {}
+    out = (data.get("prompt") or "").strip() or text
+    return out, (data.get("feedback") or "").strip()
+
+
 def studio_generate(chat_id, st, text):
     cfg = studio_of(chat_id)
     pending = [i for i in st.pending if i in st.images]
     st.pending = []
     refs = ["#%d" % i for i in pending]
     turn = Turn()
+    prompt = text
+    if cfg.get("optimize", True):
+        prompt, feedback = optimize_prompt(st, cfg["mode"], text, len(refs), turn)
+        if feedback:
+            BRAIN.append("taste", "否决「%s」：%s" % ("图片" if cfg["mode"] == "image" else "视频", feedback),
+                         section="否决记录（每次说不好时记一句原因）")
+        send_text(chat_id, "📝 提示词：%s%s" % (prompt, "\n（已记下：%s）" % feedback if feedback else ""))
+    st.last_prompt = prompt
     if cfg["mode"] == "image":
-        args = {"prompt": text, "references": refs, "aspect_ratio": cfg["aspect"], "count": cfg["count"],
-                "model": cfg["model"], "quality": "normal"}
+        args = {"prompt": prompt, "references": refs, "aspect_ratio": cfg["aspect"], "count": cfg["count"],
+                "model": cfg["model"], "quality": "normal", "res": cfg.get("res", "2K")}
         res = tool_generate_image(st, chat_id, args, turn)
         if res.get("need_confirm"):
             jid = "%d" % (time.time() * 1000)
@@ -1464,14 +1558,14 @@ def studio_generate(chat_id, st, text):
             send_card(chat_id, confirm_card(jid, "这次超过确认线", res["quote"]))
             return
     else:
-        args = {"prompt": text, "first_frame": refs[0] if len(refs) == 1 else None,
+        args = {"prompt": prompt, "first_frame": refs[0] if len(refs) == 1 else None,
                 "references": refs if len(refs) > 1 else [], "duration": cfg["duration"],
                 "resolution": cfg["resolution"], "aspect_ratio": cfg["aspect"], "audio": cfg["audio"],
                 "model": cfg["model"], "confirmed": False}
         res = tool_generate_video(st, chat_id, args, turn)
         jid = "%d" % (time.time() * 1000)
         PENDING_JOBS[jid] = (chat_id, "video", dict(args, confirmed=True), time.time())
-        send_card(chat_id, confirm_card(jid, "🎬 确认生成视频？", "%s\n内容：%s" % (res.get("quote", ""), text[:200])))
+        send_card(chat_id, confirm_card(jid, "🎬 确认生成视频？", res.get("quote", "")))
         return
     footer = turn.footer()
     if footer:
@@ -1515,7 +1609,7 @@ def apply_card_action(value, option):
             m[role]["backup"], m[role]["primary"] = m[role]["primary"], option
             save_models(m)
         return "%s 已换成 %s" % (ROLES[role], option), defaults_card()
-    if k in ("model", "aspect", "count", "duration", "resolution", "audio"):
+    if k in ("model", "aspect", "count", "duration", "resolution", "audio", "res", "optimize"):
         c = value["c"]
         if not studio_of(c):
             return "这个窗口已不是工作室", None
@@ -2063,6 +2157,7 @@ def main():
         (ASSETS / c).mkdir(exist_ok=True)
     CFG = load_config()
     BRAIN.ensure(legacy_rules=read_text(MEMORY_FILE))
+    ensure_prompt_skills()
     MG = ModelGo(CFG["modelgo_api_key"])
     print("正在获取 ModelGo 实时价格…")
     print("价格已更新：%d 个模型" % len(CATALOG.models) if CATALOG.refresh(force=True)
