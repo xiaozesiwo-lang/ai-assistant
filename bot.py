@@ -70,7 +70,7 @@ KIND_NAMES = {"文字": "text", "聊天": "text", "文本": "text", "图片": "i
 
 CATALOG = Catalog(BASE / "catalog.json")
 BRAIN = Brain(BASE)
-VERSION = "2.4"
+VERSION = "2.5"
 
 log_lock = threading.Lock()
 
@@ -1519,6 +1519,37 @@ def send_card(chat_id, card):
 
 IMAGE_PROMPT_SKILL = """---
 name: 出图提示词
+description: 图片工作室里把用户的一句大白话改写成详细出图提示词时用（v2）
+---
+## 先判断
+1. 用户是“新要一张图”，还是对上一张提意见（“太假了”“脸瘦一点”“换个背景”“再来一张”）。提意见就在上一版提示词上只改他说的地方，其余一字不动，不要从头写。
+2. 用户说了的东西一律保留，不准改掉或“优化”掉（人物、数量、颜色、文字、风格、比例）。
+3. 有参考图时先看图：说清每张图的角色，例如“图1是产品，必须完全保持外观、颜色、logo、材质和结构不变”“图2只参考构图和光线”。产品图永远放第一优先级。
+
+## 写法（Seedream 这类模型最吃这一套）
+- 用完整的中文自然语言句子写成一段，不要堆关键词，不要用逗号罗列一串形容词。
+- 只定一个视觉方向，不要把互相冲突的风格写在一起。
+- 按这个顺序写：主体是谁/是什么 → 在做什么、姿态和表情 → 在哪里、背景有什么 → 光线（来自哪个方向、什么时间、软硬、色温）→ 镜头（景别、机位高低、角度、焦段、景深）→ 色调与质感 → 用途（电商主图/详情页/海报/社媒）。
+- 光线要写具体，例如“傍晚低角度暖光从画面左侧打来，面部有柔和的明暗过渡”，不要只写“光线好”。
+- 默认是真实摄影：写出真实皮肤纹理、自然的衣物褶皱、轻微的胶片颗粒或手机拍摄的随手感；不要“完美无瑕”“8K 超清 大师杰作”这类空话，它们只会让画面更假、更塑料。
+- 画面里默认不要任何文字、水印、logo（产品本身自带的除外）。用户明确要文字时，把要出现的字用中文引号原样写出来，并说明字的位置、大小和字体风格。
+- 不要写“不要……”这类否定句来排除东西，直接描述想要的样子。
+- 每次换一点不同的细节（服装、场景、光线、机位），不要每张都一样。
+
+## 电商图额外要点
+- 产品是主角：写清楚产品在画面中的位置、大小占比和朝向，确保关键卖点部位清晰可见。
+- 场景和道具要和产品的使用场景相关、真实可信，不要堆无关的装饰。
+- 主图偏干净、主体突出；详情页和种草图偏生活场景、有人在用。
+
+## 完成前检查
+- 用户原话里的每个要求都在提示词里
+- 没有自相矛盾的描述
+- 长度 100~250 字
+## 要避开的错误
+"""
+
+OLD_IMAGE_PROMPT_SKILL = """---
+name: 出图提示词
 description: 图片工作室里把用户的一句大白话改写成详细出图提示词时用
 ---
 ## 步骤
@@ -1554,14 +1585,23 @@ description: 视频工作室里把用户的一句话改写成视频生成提示�
 """
 
 
+def _skill_body(text):
+    return text.split("## 要避开的错误")[0].strip()
+
+
 def ensure_prompt_skills():
     for name, text in (("出图提示词", IMAGE_PROMPT_SKILL), ("视频提示词", VIDEO_PROMPT_SKILL),
                        ("电商复刻", REPLICATE_SKILL)):
         if not BRAIN.read_skill(name):
             BRAIN.save_skill(name, text)
+    # 出图提示词升级到 v2：只在用户没手动改过正文时升级，保留“要避开的错误”里记下的内容
+    cur = BRAIN.read_skill("出图提示词")
+    if cur and _skill_body(cur) == _skill_body(OLD_IMAGE_PROMPT_SKILL):
+        tail = cur.split("## 要避开的错误", 1)[1] if "## 要避开的错误" in cur else ""
+        BRAIN.save_skill("出图提示词", IMAGE_PROMPT_SKILL.rstrip() + tail.rstrip("\n").rstrip() + "\n")
 
 
-def optimize_prompt(st, mode, text, n_refs, turn):
+def optimize_prompt(st, mode, text, n_refs, turn, ref_paths=None):
     """Cheap model turns plain words into a detailed prompt using the editable skill + taste.
     Returns (prompt, feedback_or_empty)."""
     skill = "出图提示词" if mode == "image" else "视频提示词"
@@ -1573,10 +1613,19 @@ def optimize_prompt(st, mode, text, n_refs, turn):
 
 上一版提示词：{last}
 用户这次说：{text}
-附带参考图：{n_refs} 张
+附带参考图：{n_refs} 张（如果下面附了图片，按顺序就是图1、图2……，先看清楚再写）
 
 只输出 JSON：{{"prompt": "最终提示词", "feedback": "如果用户在否定或批评上一张，用一句话写下他不满意的原因（尽量用他的原话）；否则空字符串"}}"""
-    msg = chat_call("chat", [{"role": "user", "content": prompt}], turn)
+    parts = [{"type": "text", "text": prompt}]
+    for pth in (ref_paths or [])[:6]:
+        parts.append({"type": "image_url", "image_url": {"url": to_data_uri(pth, 1024)}})
+    content = parts if len(parts) > 1 else prompt
+    # 用写作模型（默认 Claude Sonnet）来写提示词：审美更好，每次几分钱；失败自动退回便宜模型
+    try:
+        msg = chat_call("writer", [{"role": "user", "content": content}], turn, kind="writer")
+    except Exception as e:  # noqa
+        log("提示词优化改用便宜模型", e)
+        msg = chat_call("chat", [{"role": "user", "content": content}], turn)
     raw = msg.get("content") or ""
     m = re.search(r"\{.*\}", raw, re.S)
     try:
@@ -1595,7 +1644,8 @@ def studio_generate(chat_id, st, text):
     turn = Turn()
     prompt = text
     if cfg.get("optimize", True):
-        prompt, feedback = optimize_prompt(st, cfg["mode"], text, len(refs), turn)
+        prompt, feedback = optimize_prompt(st, cfg["mode"], text, len(refs), turn,
+                                           [st.images[i]["path"] for i in pending])
         if feedback:
             BRAIN.append("taste", "否决「%s」：%s" % ("图片" if cfg["mode"] == "image" else "视频", feedback),
                          section="否决记录（每次说不好时记一句原因）")
