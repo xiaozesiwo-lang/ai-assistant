@@ -28,6 +28,15 @@ from lark_oapi.api.im.v1 import (
     GetMessageResourceRequest,
     P2ImMessageReceiveV1,
 )
+try:
+    from lark_oapi.api.im.v1 import CreateChatRequest, CreateChatRequestBody
+except ImportError:  # noqa
+    CreateChatRequest = CreateChatRequestBody = None
+try:
+    from lark_oapi.event.callback.model.p2_card_action_trigger import (
+        P2CardActionTrigger, P2CardActionTriggerResponse)
+except ImportError:  # noqa
+    P2CardActionTrigger = P2CardActionTriggerResponse = None
 
 from brain import Brain, FILE_NAMES, FILES as BRAIN_FILES
 from catalog import Catalog, kind_of
@@ -60,7 +69,7 @@ KIND_NAMES = {"文字": "text", "聊天": "text", "文本": "text", "图片": "i
 
 CATALOG = Catalog(BASE / "catalog.json")
 BRAIN = Brain(BASE)
-VERSION = "2.0"
+VERSION = "2.1"
 
 log_lock = threading.Lock()
 
@@ -1289,6 +1298,301 @@ def watcher_loop():
             log("监视出错", traceback.format_exc())
 
 
+# ---------------------------------------------------------------- studios & cards
+STUDIO_FILE = BASE / "studios.json"
+STUDIO_LOCK = threading.Lock()
+STUDIO_DEFAULTS = {
+    "image": {"aspect": "3:4", "count": 1},
+    "video": {"duration": 5, "resolution": "720p", "aspect": "9:16", "audio": True},
+}
+ASPECTS = {"image": ["1:1", "3:4", "4:3", "9:16", "16:9"], "video": ["9:16", "16:9", "1:1"]}
+PENDING_JOBS = {}   # id -> (chat_id, kind, args, created)
+
+
+def load_studios():
+    try:
+        return json.loads(STUDIO_FILE.read_text(encoding="utf-8"))
+    except Exception:  # noqa
+        return {}
+
+
+def save_studios(d):
+    with STUDIO_LOCK:
+        STUDIO_FILE.write_text(json.dumps(d, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def studio_of(chat_id):
+    return load_studios().get(chat_id)
+
+
+def set_studio(chat_id, mode):
+    d = load_studios()
+    if mode is None:
+        d.pop(chat_id, None)
+    else:
+        role = "image" if mode == "image" else "video_draft"
+        old = d.get(chat_id) or {}
+        cfg = old if old.get("mode") == mode else dict(STUDIO_DEFAULTS[mode], mode=mode, model=load_models()[role]["primary"])
+        d[chat_id] = cfg
+    save_studios(d)
+    return d.get(chat_id)
+
+
+def update_studio(chat_id, **kw):
+    d = load_studios()
+    if chat_id in d:
+        d[chat_id].update(kw)
+        save_studios(d)
+    return d.get(chat_id)
+
+
+def short_price(mid):
+    c = CATALOG.unit_cost(mid, rate())
+    if c is None:
+        return "价格未知"
+    k = kind_of(CATALOG.get(mid) or {})
+    return "¥%.2f%s" % (c, {"image": "/张", "video": "/5秒", "text": "/次"}.get(k, ""))
+
+
+def model_options(kind, current=None, limit=25):
+    marks = data_marks(kind)
+    ids = [m["model_id"] for m in CATALOG.list(kind)]
+
+    def key(i):
+        r = CATALOG.rank_of(i)
+        return (i != current, i not in marks, r["rank"] if r else 9999, i)
+    ids.sort(key=key)
+    if kind == "text":
+        rec = load_models().get("recommend", {})
+        using = {load_models()[r]["primary"] for r in ROLES}
+        ids = [i for i in ids if i in marks or i in rec or i in using or i == current] or ids
+    opts = []
+    for i in ids[:limit]:
+        r = CATALOG.rank_of(i)
+        tag = "".join(x[0] for x in marks.get(i, []))
+        label = "%s%s · %s%s" % (tag + " " if tag else "", i, short_price(i), (" · 第%d名" % r["rank"]) if r else "")
+        opts.append({"text": {"tag": "plain_text", "content": label[:60]}, "value": i})
+    return opts
+
+
+def _btn(text, value, primary=False):
+    return {"tag": "button", "text": {"tag": "plain_text", "content": text},
+            "type": "primary" if primary else "default", "value": value}
+
+
+def _select(placeholder, options, value, initial=None):
+    el = {"tag": "select_static", "placeholder": {"tag": "plain_text", "content": placeholder},
+          "options": options, "value": value}
+    if initial and any(o["value"] == initial for o in options):
+        el["initial_option"] = initial
+    return el
+
+
+def studio_card(chat_id):
+    cfg = studio_of(chat_id)
+    mode = cfg["mode"]
+    kind = "image" if mode == "image" else "video"
+    mid = cfg["model"]
+    r = CATALOG.rank_of(mid)
+    title = "🖼 图片工作室" if mode == "image" else "🎬 视频工作室"
+    if mode == "image":
+        now = "当前：**%s**　%s%s\n比例 %s · 每次 %d 张\n直接发文字就出图；先发图再发文字 = 用它当参考图。" % (
+            mid, short_price(mid), (" · 第%d名" % r["rank"]) if r else "", cfg["aspect"], cfg["count"])
+    else:
+        res = CATALOG.pick_resolution(mid, cfg["resolution"])
+        cny, est = cost_video(mid, cfg["duration"], res, "文生视频", cfg["audio"])
+        now = "当前：**%s**%s\n%d秒 · %s · %s · %s　每条约 %s\n发文字 = 文生视频；先发一张图再发文字 = 用它当首帧。每次先报价，点确认才生成。" % (
+            mid, (" · 第%d名" % r["rank"]) if r else "", cfg["duration"], res, cfg["aspect"],
+            "带声音" if cfg["audio"] else "无声", fmt_cny(cny, est))
+    els = [{"tag": "div", "text": {"tag": "lark_md", "content": now}},
+           {"tag": "action", "actions": [_select("换模型（🏆质量 💰性价比 🪙便宜）", model_options(kind, mid),
+                                                 {"k": "model", "c": chat_id}, mid)]},
+           {"tag": "action", "actions": [_btn(a, {"k": "aspect", "v": a, "c": chat_id}, a == cfg["aspect"])
+                                         for a in ASPECTS[kind]]}]
+    if mode == "image":
+        els.append({"tag": "action", "actions": [_btn("%d张" % n, {"k": "count", "v": n, "c": chat_id}, n == cfg["count"])
+                                                 for n in (1, 2, 4)]})
+    else:
+        els.append({"tag": "action", "actions": [_btn("%d秒" % n, {"k": "duration", "v": n, "c": chat_id}, n == cfg["duration"])
+                                                 for n in (5, 10)] +
+                    [_btn(x, {"k": "resolution", "v": x, "c": chat_id}, x == cfg["resolution"]) for x in ("720p", "1080p")] +
+                    [_btn("有声" if not cfg["audio"] else "静音", {"k": "audio", "v": not cfg["audio"], "c": chat_id})]})
+    els.append({"tag": "note", "elements": [{"tag": "plain_text", "content": "价格实时（%s）；排名来自 ModelGo 评测榜。发“设置”再调出这张卡片。" % CATALOG.age_text()}]})
+    return {"config": {"wide_screen_mode": True, "update_multi": True},
+            "header": {"title": {"tag": "plain_text", "content": title}, "template": "blue" if mode == "image" else "purple"},
+            "elements": els}
+
+
+def defaults_card():
+    m = load_models()
+    els = [{"tag": "div", "text": {"tag": "lark_md", "content": "**默认模型**（点下拉直接换，马上生效）\n前面的标记：🏆质量最好 💰性价比最高 🪙便宜够用；价格实时。"}}]
+    for role in ROLES:
+        kind = ROLE_KIND[role]
+        cur = m[role]["primary"]
+        els.append({"tag": "div", "text": {"tag": "lark_md", "content": "**%s**：%s（%s）" % (ROLES[role], cur, short_price(cur))}})
+        els.append({"tag": "action", "actions": [_select("换%s模型" % ROLES[role], model_options(kind, cur), {"k": "role", "r": role}, cur)]})
+    els.append({"tag": "note", "elements": [{"tag": "plain_text", "content": "想要专门的窗口：发“开图片窗口”或“开视频窗口”。价格更新于 %s。" % CATALOG.age_text()}]})
+    return {"config": {"wide_screen_mode": True, "update_multi": True},
+            "header": {"title": {"tag": "plain_text", "content": "⚙️ 选模型"}, "template": "turquoise"}, "elements": els}
+
+
+def confirm_card(job_id, title, quote):
+    return {"config": {"wide_screen_mode": True, "update_multi": True},
+            "header": {"title": {"tag": "plain_text", "content": title}, "template": "orange"},
+            "elements": [{"tag": "div", "text": {"tag": "lark_md", "content": quote}},
+                         {"tag": "action", "actions": [_btn("✅ 确认生成", {"k": "go", "id": job_id}, True),
+                                                       _btn("取消", {"k": "cancel", "id": job_id})]}]}
+
+
+def send_card(chat_id, card):
+    return send(chat_id, "interactive", card)
+
+
+def studio_generate(chat_id, st, text):
+    cfg = studio_of(chat_id)
+    pending = [i for i in st.pending if i in st.images]
+    st.pending = []
+    refs = ["#%d" % i for i in pending]
+    turn = Turn()
+    if cfg["mode"] == "image":
+        args = {"prompt": text, "references": refs, "aspect_ratio": cfg["aspect"], "count": cfg["count"],
+                "model": cfg["model"], "quality": "normal"}
+        res = tool_generate_image(st, chat_id, args, turn)
+        if res.get("need_confirm"):
+            jid = "%d" % (time.time() * 1000)
+            PENDING_JOBS[jid] = (chat_id, "image", dict(args, confirmed=True), time.time())
+            send_card(chat_id, confirm_card(jid, "这次超过确认线", res["quote"]))
+            return
+    else:
+        args = {"prompt": text, "first_frame": refs[0] if len(refs) == 1 else None,
+                "references": refs if len(refs) > 1 else [], "duration": cfg["duration"],
+                "resolution": cfg["resolution"], "aspect_ratio": cfg["aspect"], "audio": cfg["audio"],
+                "model": cfg["model"], "confirmed": False}
+        res = tool_generate_video(st, chat_id, args, turn)
+        jid = "%d" % (time.time() * 1000)
+        PENDING_JOBS[jid] = (chat_id, "video", dict(args, confirmed=True), time.time())
+        send_card(chat_id, confirm_card(jid, "🎬 确认生成视频？", "%s\n内容：%s" % (res.get("quote", ""), text[:200])))
+        return
+    footer = turn.footer()
+    if footer:
+        send_text(chat_id, footer)
+
+
+def run_pending(jid):
+    job = PENDING_JOBS.pop(jid, None)
+    if not job:
+        return
+    chat_id, kind, args, _t = job
+    st = state_for(chat_id)
+    job_start()
+    try:
+        with st.lock:
+            turn = Turn()
+            if kind == "image":
+                tool_generate_image(st, chat_id, args, turn)
+            else:
+                tool_generate_video(st, chat_id, args, turn)
+            if turn.footer():
+                send_text(chat_id, turn.footer())
+    except ModelGoError as e:
+        send_text(chat_id, "模型调用出错了：%s" % str(e)[:300])
+    except Exception as e:  # noqa
+        log("生成出错", traceback.format_exc())
+        send_text(chat_id, "出错了：%s" % str(e)[:300])
+    finally:
+        job_end()
+
+
+def apply_card_action(value, option):
+    """Returns (toast, new_card or None)."""
+    k = (value or {}).get("k")
+    if k == "role":
+        role = value["r"]
+        if not option or not CATALOG.get(option):
+            return "没选中模型", None
+        m = load_models()
+        if m[role]["primary"] != option:
+            m[role]["backup"], m[role]["primary"] = m[role]["primary"], option
+            save_models(m)
+        return "%s 已换成 %s" % (ROLES[role], option), defaults_card()
+    if k in ("model", "aspect", "count", "duration", "resolution", "audio"):
+        c = value["c"]
+        if not studio_of(c):
+            return "这个窗口已不是工作室", None
+        v = option if k == "model" else value.get("v")
+        if k == "model" and not CATALOG.get(v or ""):
+            return "没选中模型", None
+        update_studio(c, **{k: v})
+        return "已切换", studio_card(c)
+    if k == "go":
+        if value["id"] not in PENDING_JOBS:
+            return "这个已经处理过或过期了", None
+        POOL.submit(run_pending, value["id"])
+        return "开始生成，好了自动发你", None
+    if k == "cancel":
+        PENDING_JOBS.pop(value.get("id"), None)
+        return "已取消", None
+    return "未知操作", None
+
+
+def on_card_action(data):
+    try:
+        ev = data.event
+        value = ev.action.value or {}
+        if isinstance(value, str):
+            value = json.loads(value)
+        toast, card = apply_card_action(value, getattr(ev.action, "option", None))
+    except Exception as e:  # noqa
+        log("卡片出错", traceback.format_exc())
+        toast, card = "出错了：%s" % str(e)[:60], None
+    resp = {"toast": {"type": "info", "content": toast}}
+    if card:
+        resp["card"] = {"type": "raw", "data": card}
+    return P2CardActionTriggerResponse(resp)
+
+
+def create_studio_group(chat_id, mode, open_id):
+    name = "🖼 图片工作室" if mode == "image" else "🎬 视频工作室"
+    if CreateChatRequest and open_id:
+        try:
+            req = (CreateChatRequest.builder().user_id_type("open_id").set_bot_manager(True)
+                   .request_body(CreateChatRequestBody.builder().name(name).chat_mode("group").chat_type("private")
+                                 .user_id_list([open_id]).build()).build())
+            resp = FEISHU.im.v1.chat.create(req)
+            if resp.success():
+                gid = resp.data.chat_id
+                set_studio(gid, mode)
+                send_text(gid, "这是你的%s。直接发描述就开始做，不用 @ 我。" % name)
+                send_card(gid, studio_card(gid))
+                send_text(chat_id, "✅ 已建好群「%s」，去飞书消息列表里找它。" % name)
+                return
+            log("建群失败", resp.code, resp.msg)
+        except Exception:  # noqa
+            log("建群出错", traceback.format_exc())
+    send_text(chat_id, "我建不了群（可能缺少建群权限）。你可以自己建：\n1. 飞书右上角 ＋ → 创建群组，名字随意\n2. 群设置 → 群机器人 → 添加机器人，选我\n3. 在群里 @我 发“设为%s窗口”" % ("图片" if mode == "image" else "视频"))
+
+
+def studio_command(chat_id, st, t, open_id=None):
+    if t in ("开图片窗口", "图片窗口", "图片工作室"):
+        create_studio_group(chat_id, "image", open_id)
+    elif t in ("开视频窗口", "视频窗口", "视频工作室"):
+        create_studio_group(chat_id, "video", open_id)
+    elif t in ("设为图片窗口", "设成图片窗口"):
+        set_studio(chat_id, "image")
+        send_card(chat_id, studio_card(chat_id))
+    elif t in ("设为视频窗口", "设成视频窗口"):
+        set_studio(chat_id, "video")
+        send_card(chat_id, studio_card(chat_id))
+    elif t in ("取消窗口", "设为聊天窗口", "普通模式"):
+        set_studio(chat_id, None)
+        send_text(chat_id, "这里恢复成普通聊天。")
+    elif t in ("设置", "选模型", "模型", "/模型", "/设置"):
+        send_card(chat_id, studio_card(chat_id) if studio_of(chat_id) else defaults_card())
+    else:
+        return False
+    return True
+
+
 # ---------------------------------------------------------------- brain features
 REJECT_WORDS = ("不好", "重来", "不行", "太假", "不对", "不满意", "不喜欢", "难看", "重做", "换一个", "太丑", "太俗")
 
@@ -1539,7 +1843,9 @@ HELP = """我是你的个人 AI 助手，直接说人话就行，比如：
 · 技能 ／ 测试集 ／ 建议（复盘建议）／ 批准 1 3 ／ 全部批准
 · 复盘 —— 马上复盘今天的对话（每晚 23:30 也会自动做）
 · 导出大脑 —— 把记忆、技能、测试集打包发你
-· 模型 ／ 推荐 ／ 动态 ／ 花费 ／ 资产 ／ 状态 ／ 清空
+· 模型 —— 弹出选模型卡片，点一下就换
+· 开图片窗口 ／ 开视频窗口 —— 建专门的群，发描述就出图/出视频，在卡片上选模型和比例
+· 推荐 ／ 动态 ／ 花费 ／ 资产 ／ 状态 ／ 清空
 
 每条回复最后会标明用了哪个模型、花了多少钱。"""
 
@@ -1556,8 +1862,10 @@ def normalize_command(text):
     return t
 
 
-def handle_command(chat_id, st, text):
+def handle_command(chat_id, st, text, open_id=None):
     t = normalize_command(text)
+    if studio_command(chat_id, st, t, open_id):
+        return True
     if brain_command(chat_id, st, t):
         return True
     if t in ("帮助", "help", "/help", "?", "？"):
@@ -1567,7 +1875,7 @@ def handle_command(chat_id, st, text):
                                           ("：" + a["description"][:40]) if a["description"] else "")
                  for a in list_assets()]
         send_text(chat_id, "\n".join(lines) or "还没有资产。")
-    elif t in ("模型", "/模型"):
+    elif t in ("模型说明", "当前模型"):
         send_text(chat_id, roles_text())
     elif t.startswith("模型") and t[2:].strip().split(" ")[0] in KIND_NAMES:
         rest = t[2:].strip().split()
@@ -1596,17 +1904,19 @@ def handle_command(chat_id, st, text):
     return True
 
 
-def handle(chat_id, message_id, msg_type, content):
+def handle(chat_id, message_id, msg_type, content, open_id=None):
     job_start()
     try:
-        _handle(chat_id, message_id, msg_type, content)
+        _handle(chat_id, message_id, msg_type, content, open_id)
     finally:
         job_end()
 
 
-def _handle(chat_id, message_id, msg_type, content):
+def _handle(chat_id, message_id, msg_type, content, open_id=None):
     st = state_for(chat_id)
-    remember_owner(chat_id)
+    studio = studio_of(chat_id)
+    if not studio:
+        remember_owner(chat_id)
     with st.lock:
         try:
             text, keys = parse_message(msg_type, content)
@@ -1616,14 +1926,21 @@ def _handle(chat_id, message_id, msg_type, content):
                 iid = st.add_image(p, "用户发送")
                 new_ids.append(iid)
                 st.pending.append(iid)
-            text = text.strip()
+            text = re.sub(r"@_user_\d+", "", text).strip()
             if not text:
+                if new_ids and studio:
+                    send_text(chat_id, "收到图 %s，接着发文字描述，我就拿它%s。" % (
+                        " ".join("#%d" % i for i in new_ids), "当参考图出图" if studio["mode"] == "image" else "当首帧做视频"))
+                    return
                 if new_ids:
                     send_text(chat_id, "收到图 %s，要拿它做什么？" % " ".join("#%d" % i for i in new_ids))
                 else:
                     send_text(chat_id, "这种消息我还看不懂，发文字或图片吧。")
                 return
-            if handle_command(chat_id, st, text):
+            if handle_command(chat_id, st, text, open_id):
+                return
+            if studio:
+                studio_generate(chat_id, st, text)
                 return
             if st.interview is not None:
                 interview_answer(chat_id, st, text)
@@ -1728,10 +2045,14 @@ def on_message(data: P2ImMessageReceiveV1) -> None:
     SEEN[msg.message_id] = now
     for k in [k for k, t in SEEN.items() if now - t > 3600]:
         del SEEN[k]
-    if msg.chat_type != "p2p":
+    if msg.chat_type != "p2p" and not studio_of(msg.chat_id) and not (msg.mentions or []):
         return
-    log("收到消息", msg.message_type)
-    POOL.submit(handle, msg.chat_id, msg.message_id, msg.message_type, msg.content)
+    try:
+        open_id = data.event.sender.sender_id.open_id
+    except AttributeError:
+        open_id = None
+    log("收到消息", msg.chat_type, msg.message_type)
+    POOL.submit(handle, msg.chat_id, msg.message_id, msg.message_type, msg.content, open_id)
 
 
 def main():
@@ -1754,7 +2075,10 @@ def main():
     FEISHU = (lark.Client.builder().app_id(CFG["feishu_app_id"])
               .app_secret(CFG["feishu_app_secret"]).log_level(lark.LogLevel.WARNING).build())
     handler = (lark.EventDispatcherHandler.builder("", "")
-               .register_p2_im_message_receive_v1(on_message).build())
+               .register_p2_im_message_receive_v1(on_message))
+    if P2CardActionTriggerResponse is not None:
+        handler = handler.register_p2_card_action_trigger(on_card_action)
+    handler = handler.build()
     ws = lark.ws.Client(CFG["feishu_app_id"], CFG["feishu_app_secret"],
                         event_handler=handler, log_level=lark.LogLevel.INFO)
     print("\n机器人已启动。这个窗口不要关；去飞书里给“我的AI制片人”发消息试试（发“帮助”看用法）。\n")
