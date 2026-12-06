@@ -1,0 +1,44 @@
+{
+  "chat": {
+    "primary": "deepseek-flash",
+    "backup": "gemini-4-hydrogen"
+  },
+  "writer": {
+    "primary": "claude-sonnet-5.5",
+    "backup": "gemini-4-neon"
+  },
+  "image": {
+    "primary": "doubao-seedream-5.5",
+    "backup": "doubao-seedream-5.0-pro"
+  },
+  "image_hq": {
+    "primary": "gemini-3-pro-image",
+    "backup": "doubao-seedream-5.5"
+  },
+  "video_draft": {
+    "primary": "doubao-seedance-2.0-mini",
+    "backup": "wan3.0-video"
+  },
+  "video_final": {
+    "primary": "magi-2",
+    "backup": "doubao-seedance-2.5-flash"
+  },
+  "usd_to_cny": 7.1,
+  "recommend": {
+    "deepseek-flash": "日常调度·最便宜",
+    "gemini-4-hydrogen": "便宜·看图强",
+    "qwen4-max": "中文写作·便宜",
+    "claude-sonnet-5.5": "写剧本首选",
+    "gemini-4-neon": "写作备选",
+    "claude-opus-5.5": "最强·贵",
+    "gpt-6.1-sol": "逻辑强·贵",
+    "doubao-seedream-5.5": "性价比首选·电商图",
+    "doubao-seedream-5.0-flash": "最便宜·批量",
+    "doubao-seedream-5.0-pro": "电商排版·图内文字",
+    "gemini-3-pro-image": "人物一致·贵",
+    "gemini-3.1-flash-image": "人物一致·中价",
+    "gpt-image-2": "创意·贵",
+    "minimax-h3-image": "最高4K",
+    "doubao-seedance-2.0-mini": "草稿·最便宜（榜上无评测）"
+  }
+}

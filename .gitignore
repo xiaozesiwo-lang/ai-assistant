@@ -1,0 +1,8 @@
+__pycache__/
+config.json
+*.zip
+brain/
+assets/
+outputs/
+logs/
+usage.jsonl
