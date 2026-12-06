@@ -1290,47 +1290,61 @@ def watcher_loop():
 
 
 # ---------------------------------------------------------------- brain features
-INTERVIEW_MAX = 25
 REJECT_WORDS = ("不好", "重来", "不行", "太假", "不对", "不满意", "不喜欢", "难看", "重做", "换一个", "太丑", "太俗")
 
 
+INTERVIEW_TOPICS = [
+    "你平时让我干的活主要是哪几类（写文案/剧本、出图、出视频、查资料、别的）",
+    "你最常用的平台和工具（发到哪、用什么剪辑或作图）",
+    "我回复你时你喜欢什么样：长短、要不要解释、要不要给几个选项",
+    "花钱的习惯：单次任务大概能接受花多少，什么情况愿意多花",
+    "你讨厌什么：说话方式、文案腔调、画面风格（越具体越好）",
+    "你喜欢什么：给一两个你觉得好的文案、视频或图片的例子（可以直接发链接、截图或贴文字）",
+    "你的文风：贴一段你自己写的、满意的文字",
+    "以后要我一直记住的事实（店铺/账号/常用人物/产品/固定要求）",
+]
+
+
 def ask_next_question(chat_id, st):
-    turn = Turn()
+    """Cover a fixed set of practical topics, one each, with easy example answers; never drill into one thread."""
     qa = st.interview["qa"]
-    qa_text = "\n".join("问：%s\n答：%s" % (x["q"], x["a"]) for x in qa) or "（还没开始）"
-    prompt = f"""你在采访用户，目的是写好三份文件：
-me.md：他是谁、在做什么、给谁做、怎么做决定、在乎什么；
-voice.md：他怎么写东西、喜欢和讨厌的表达（最好让他给例子）；
-facts.md：关于他和他的事情、以后可以放心使用的事实。
-已有内容：
-{BRAIN.read("me", 600)}
-已经问过的：
-{qa_text}
-请提出下一个问题。一次只问一个，具体、好回答。顺序大致是：做什么和给谁 → 怎么做决定、在乎什么 → 文风和例子 → 绝不想被怎么说/怎么做。
-不要重复已问过的。只输出问题本身。"""
+    i = len(qa)
+    if i >= len(INTERVIEW_TOPICS):
+        finish_interview(chat_id, st)
+        return
+    turn = Turn()
+    prev = "\n".join("问：%s\n答：%s" % (x["q"], x["a"]) for x in qa[-3:]) or "（无）"
+    prompt = f"""把下面这个话题改写成一个口语化的问题问用户，并给 3~4 个他可以直接回编号的示例答案（他也可以自己写）。
+不要追问细节，不要用“指标、取舍、方案”这类咨询腔，问题一句话说完。
+话题：{INTERVIEW_TOPICS[i]}
+他前面的回答（参考，避免重复问已经答过的）：
+{prev}
+输出格式：
+问题一行
+1. …
+2. …
+3. …"""
     msg = chat_call("chat", [{"role": "user", "content": prompt}], turn)
-    q = (msg.get("content") or "").strip() or "还有什么是你希望我一直记得的？"
+    q = (msg.get("content") or "").strip() or INTERVIEW_TOPICS[i]
     st.interview["q"] = q
-    send_text(chat_id, "🎤 第 %d/%d 题：%s\n（发“结束采访”我就开始整理）" % (len(qa) + 1, INTERVIEW_MAX, q))
+    send_text(chat_id, "🎤 %d/%d　%s\n\n（回编号、自己写都行；“跳过”换下一题；“结束采访”马上整理）" % (i + 1, len(INTERVIEW_TOPICS), q))
 
 
 def interview_answer(chat_id, st, text):
-    st.interview["qa"].append({"q": st.interview.get("q") or "", "a": text})
-    if len(st.interview["qa"]) >= INTERVIEW_MAX:
-        finish_interview(chat_id, st)
-    else:
-        ask_next_question(chat_id, st)
+    st.interview["qa"].append({"q": st.interview.get("q") or "", "a": "（跳过）" if text.strip() in ("跳过", "下一个", "不知道") else text})
+    ask_next_question(chat_id, st)
 
 
 def finish_interview(chat_id, st):
     iv, st.interview = st.interview, None
-    qa = (iv or {}).get("qa") or []
+    qa = [x for x in ((iv or {}).get("qa") or []) if x["a"] != "（跳过）"]
     if not qa:
         send_text(chat_id, "采访已取消，没有记录任何内容。")
         return
     turn = Turn()
     qa_text = "\n".join("问：%s\n答：%s" % (x["q"], x["a"]) for x in qa)
     prompt = f"""根据下面的采访，整理三份文件的内容。只写采访里有依据的内容，不要编造，不要美化。
+用户回的是编号时，按问题里对应选项的意思写。重点写“以后干活时能直接用上的要求”，比如回复长短、预算、讨厌的说法、常用平台。
 每份不超过一页，每条一行，以“- ”开头。
 只输出 JSON：{{"me": "...", "voice": "...", "facts": "..."}}
 
@@ -1467,7 +1481,7 @@ def brain_command(chat_id, st, t):
         send_text(chat_id, BRAIN.overview() + "\n\n发“采访我”帮我快速了解你；发“导出大脑”把所有文件打包发你备份。")
     elif t in ("采访我", "开始采访"):
         st.interview = {"qa": [], "q": None}
-        send_text(chat_id, "好，我会一次问一个问题，最多 %d 个，帮我写好“我是谁 / 文风 / 事实”。随时发“结束采访”。" % INTERVIEW_MAX)
+        send_text(chat_id, "好，%d 个实用问题，每个都给了选项，回编号就行，几分钟搞定。目的：以后不用你反复交代要求。" % len(INTERVIEW_TOPICS))
         ask_next_question(chat_id, st)
     elif t in ("结束采访", "停止采访"):
         finish_interview(chat_id, st) if st.interview else send_text(chat_id, "现在没有在采访。")
@@ -1521,7 +1535,7 @@ HELP = """我是你的个人 AI 助手，直接说人话就行，比如：
 · 这个加入“周报”的测试集，当标准答案 ／ 跑测试 周报 ／ 用 gemini-4-neon 跑一遍周报测试
 快捷指令（不花钱）：
 · 大脑 —— 我记住了你哪些东西
-· 采访我 —— 我问你最多25个问题，快速了解你
+· 采访我 —— 8 个问题（可回编号），以后不用反复交代
 · 技能 ／ 测试集 ／ 建议（复盘建议）／ 批准 1 3 ／ 全部批准
 · 复盘 —— 马上复盘今天的对话（每晚 23:30 也会自动做）
 · 导出大脑 —— 把记忆、技能、测试集打包发你
